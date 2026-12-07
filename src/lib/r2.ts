@@ -95,15 +95,19 @@ export async function deleteFiles(bucket: string, keys: string[]): Promise<void>
     batches.push(keys.slice(i, i + 1000));
   }
 
-  for (const batch of batches) {
-    const command = new DeleteObjectsCommand({
-      Bucket: bucket,
-      Delete: {
-        Objects: batch.map((key) => ({ Key: key })),
-        Quiet: true,
-      },
-    });
-    await r2Client.send(command);
+  try {
+    for (const batch of batches) {
+      const command = new DeleteObjectsCommand({
+        Bucket: bucket,
+        Delete: {
+          Objects: batch.map((key) => ({ Key: key })),
+          Quiet: true,
+        },
+      });
+      await r2Client.send(command);
+    }
+  } finally {
+    clearStatsCache(bucket);
   }
 }
 
@@ -118,13 +122,17 @@ export async function renameFile(
     CopySource: `${bucket}/${encodeURIComponent(oldKey).replace(/%2F/g, "/")}`,
     Key: newKey,
   });
-  await r2Client.send(copyCommand);
+  try {
+    await r2Client.send(copyCommand);
 
-  const deleteCommand = new DeleteObjectCommand({
-    Bucket: bucket,
-    Key: oldKey,
-  });
-  await r2Client.send(deleteCommand);
+    const deleteCommand = new DeleteObjectCommand({
+      Bucket: bucket,
+      Key: oldKey,
+    });
+    await r2Client.send(deleteCommand);
+  } finally {
+    clearStatsCache(bucket);
+  }
 }
 
 export async function uploadFile(
@@ -140,20 +148,45 @@ export async function uploadFile(
     ContentType: contentType,
   });
   await r2Client.send(command);
+  clearStatsCache(bucket);
 }
 
-export interface PrefixStats {
-  prefix: string;
+export interface SizeCount {
   totalSize: number;
   fileCount: number;
 }
 
-export async function getPrefixStats(
-  bucket: string,
-  prefix: string
-): Promise<PrefixStats> {
-  let totalSize = 0;
-  let fileCount = 0;
+export interface PrefixStats extends SizeCount {
+  prefix: string;
+  folders: Record<string, SizeCount>; // immediate child folder prefix -> stats
+}
+
+// shortcut: in-memory, per server instance; move to KV/Redis if you run several instances.
+const STATS_TTL_MS = 60_000;
+const statsCache = new Map<string, { at: number; promise: Promise<PrefixStats> }>();
+
+export function clearStatsCache(bucket: string) {
+  // bucket names can't contain "/", so this prefix match is exact
+  for (const key of statsCache.keys()) {
+    if (key.startsWith(`${bucket}/`)) statsCache.delete(key);
+  }
+}
+
+// Caches the promise so concurrent requests for the same prefix share one listing.
+export function getPrefixStats(bucket: string, prefix: string): Promise<PrefixStats> {
+  const key = `${bucket}/${prefix}`;
+  const hit = statsCache.get(key);
+  if (hit && Date.now() - hit.at < STATS_TTL_MS) return hit.promise;
+
+  const promise = computePrefixStats(bucket, prefix);
+  statsCache.set(key, { at: Date.now(), promise });
+  promise.catch(() => statsCache.delete(key));
+  return promise;
+}
+
+// One listing pass gives both the prefix total and every child folder's total.
+async function computePrefixStats(bucket: string, prefix: string): Promise<PrefixStats> {
+  const stats: PrefixStats = { prefix, totalSize: 0, fileCount: 0, folders: {} };
   let continuationToken: string | undefined;
 
   do {
@@ -165,20 +198,23 @@ export async function getPrefixStats(
     });
     const response = await r2Client.send(command);
     for (const obj of response.Contents || []) {
-      totalSize += obj.Size || 0;
-      fileCount++;
+      const size = obj.Size || 0;
+      stats.totalSize += size;
+      stats.fileCount++;
+
+      const rest = obj.Key!.slice(prefix.length);
+      const slash = rest.indexOf("/");
+      if (slash >= 0) {
+        const folder = prefix + rest.slice(0, slash + 1);
+        const f = (stats.folders[folder] ??= { totalSize: 0, fileCount: 0 });
+        f.totalSize += size;
+        f.fileCount++;
+      }
     }
     continuationToken = response.NextContinuationToken;
   } while (continuationToken);
 
-  return { prefix, totalSize, fileCount };
-}
-
-export async function getMultiplePrefixStats(
-  bucket: string,
-  prefixes: string[]
-): Promise<PrefixStats[]> {
-  return Promise.all(prefixes.map((p) => getPrefixStats(bucket, p)));
+  return stats;
 }
 
 export async function getFileContent(

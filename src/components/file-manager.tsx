@@ -121,70 +121,36 @@ export default function FileManager() {
       setFolders([]);
       setSelectedKeys(new Set());
       setFolderStats({});
+      setBucketStats(null);
+      setCurrentFolderStats(null);
       fetchFiles(selectedBucket, prefix);
     }
   }, [selectedBucket, prefix, fetchFiles]);
 
-  // Fetch bucket-level stats for analytics (when at root or bucket changes)
+  // One request gives the current prefix total plus every child folder's stats.
+  // Re-runs when `folders` changes (i.e. after any refresh); the server cache makes repeats cheap.
   useEffect(() => {
     if (!selectedBucket) return;
-    async function fetchBucketStats() {
+    let cancelled = false;
+    async function fetchStats() {
       try {
-        const params = new URLSearchParams({ bucket: selectedBucket });
+        const params = new URLSearchParams({ bucket: selectedBucket, prefix });
         const res = await fetch(`/api/files/stats?${params.toString()}`);
-        if (!res.ok) return;
+        if (!res.ok || cancelled) return;
         const data = await res.json();
-        setBucketStats(data);
+        if (cancelled) return;
+        if (prefix) setCurrentFolderStats(data);
+        else setBucketStats(data);
+        setFolderStats(data.folders);
       } catch {
         // silently fail - analytics are non-critical
       }
     }
-    fetchBucketStats();
-  }, [selectedBucket]);
-
-  // Fetch current folder stats when inside a folder
-  useEffect(() => {
-    if (!selectedBucket || !prefix) {
-      setCurrentFolderStats(null);
-      return;
-    }
-    async function fetchCurrentStats() {
-      try {
-        const params = new URLSearchParams({ bucket: selectedBucket, prefix });
-        const res = await fetch(`/api/files/stats?${params.toString()}`);
-        if (!res.ok) return;
-        const data = await res.json();
-        setCurrentFolderStats(data);
-      } catch {
-        // silently fail
-      }
-    }
-    fetchCurrentStats();
-  }, [selectedBucket, prefix]);
-
-  // Fetch stats for visible folders
-  useEffect(() => {
-    if (!selectedBucket || folders.length === 0) return;
-    async function fetchFolderStats() {
-      try {
-        const params = new URLSearchParams({
-          bucket: selectedBucket,
-          prefixes: folders.join(","),
-        });
-        const res = await fetch(`/api/files/stats?${params.toString()}`);
-        if (!res.ok) return;
-        const data = await res.json();
-        const statsMap: Record<string, { totalSize: number; fileCount: number }> = {};
-        for (const s of data.stats) {
-          statsMap[s.prefix] = { totalSize: s.totalSize, fileCount: s.fileCount };
-        }
-        setFolderStats(statsMap);
-      } catch {
-        // silently fail
-      }
-    }
-    fetchFolderStats();
-  }, [selectedBucket, folders]);
+    fetchStats();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedBucket, prefix, folders]);
 
   const navigateToFolder = (folderPrefix: string) => {
     setSearchQuery("");
